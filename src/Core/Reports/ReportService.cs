@@ -1,84 +1,77 @@
-using System;                                          // Func, Action, Tuple
-using System.Collections.Generic;                      // IEnumerable, IReadOnlyList
-using System.Linq;                                     // LINQ-методи
-using Core.Domain;                                     // Product
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Core.Domain;
 
-namespace Core.Reports;                                // простір імен звітів
+namespace Core.Reports;
 
-public static class ReportService                      // сервіс звітів
-{                                                      // початок класу
-    // 1) Фільтр + сортування + проєкція (LowStock)
+public static class ReportService
+{
+    // ДОДАТКОВЕ 2: Власний метод-розширення
+    public static IEnumerable<T> TopBy<T>(this IEnumerable<T> source, Func<T, int> selector, int n)
+    {
+        return source.OrderByDescending(selector).Take(n);
+    }
+
+    // 1) Фільтр + сортування + проєкція
     public static IReadOnlyList<StockLine> LowStock(IEnumerable<Product> source, int threshold)
-    {                                                  // початок LowStock
-        return source.Where(p => p.Quantity < threshold) // фільтруємо (відкладено)
-            .OrderBy(p => p.Quantity)                  // сортуємо за кількістю
-            .ThenBy(p => p.Sku, StringComparer.Ordinal) // стабільне сортування (другий ключ)
-            .Select(p => new StockLine(p.Sku, p.Name, p.Quantity, p.Unit)) // проєкція в DTO
-            .ToList();                                 // матеріалізація (виконання)
-    }                                                  // кінець LowStock
+    {
+        return source.Where(p => p.Quantity < threshold)
+            .OrderBy(p => p.Quantity).ThenBy(p => p.Sku, StringComparer.Ordinal)
+            .Select(p => new StockLine(p.Sku, p.Name, p.Quantity, p.Unit))
+            .ToList();
+    }
 
-    // 2) Топ-N зі стабільним порядком
+    // 2) Топ-N зі стабільним порядком (ВИКОРИСТАННЯ 1)
     public static IReadOnlyList<StockLine> TopByQuantity(IEnumerable<Product> source, int n)
-    {                                                  // початок TopByQuantity
-        return source.OrderByDescending(p => p.Quantity) // найбільші спочатку
-            .ThenBy(p => p.Sku, StringComparer.Ordinal) // стабільність (другий ключ)
-            .Take(n)                                   // беремо перші N
-            .Select(p => new StockLine(p.Sku, p.Name, p.Quantity, p.Unit)) // у DTO
-            .ToList();                                 // матеріалізація
-    }                                                  // кінець TopByQuantity
+    {
+        // Використовуємо наш кастомний TopBy, а потім додаємо ThenBy для стабільності
+        return source.TopBy(p => p.Quantity, n)
+            .OrderByDescending(p => p.Quantity).ThenBy(p => p.Sku, StringComparer.Ordinal)
+            .Select(p => new StockLine(p.Sku, p.Name, p.Quantity, p.Unit))
+            .ToList();
+    }
 
-    // 3) Групування з підрахунком і сумою
+    // ДОДАТКОВЕ 2 (ВИКОРИСТАННЯ 2): Топ-N за довжиною назви
+    public static IReadOnlyList<StockLine> TopByNameLength(IEnumerable<Product> source, int n)
+    {
+        return source.TopBy(p => p.Name.Length, n)
+            .OrderByDescending(p => p.Name.Length).ThenBy(p => p.Sku, StringComparer.Ordinal)
+            .Select(p => new StockLine(p.Sku, p.Name, p.Quantity, p.Unit))
+            .ToList();
+    }
+
+    // 3) Групування
     public static IReadOnlyList<GroupSummary> ByUnit(IEnumerable<Product> source)
-    {                                                  // початок ByUnit
-        return source.GroupBy(p => p.Unit, StringComparer.OrdinalIgnoreCase) // групуємо
-            .Select(g => new GroupSummary(g.Key, g.Count(), g.Sum(p => p.Quantity))) // проєкція
-            .OrderByDescending(s => s.TotalQuantity)   // сортуємо групи за сумою
-            .ToList();                                 // матеріалізація
-    }                                                  // кінець ByUnit
+    {
+        return source.GroupBy(p => p.Unit, StringComparer.OrdinalIgnoreCase)
+            .Select(g => new GroupSummary(g.Key, g.Count(), g.Sum(p => p.Quantity)))
+            .OrderByDescending(s => s.TotalQuantity)
+            .ToList();
+    }
 
-    // 4) Агрегати з обробкою порожньої послідовності
+    // 4) Агрегати
     public static (int Items, int Total, double Average, int Max) Totals(IEnumerable<Product> source)
-    {                                                  // початок Totals
-        var list = source.ToList();                    // матеріалізуємо, щоб не читати двічі
-        if (list.Count == 0)                           // якщо порожньо
-            return (0, 0, 0d, 0);                      // безпечні нулі
+    {
+        var list = source.ToList();
+        if (list.Count == 0) return (0, 0, 0d, 0);
+        return (list.Count, list.Sum(p => p.Quantity), list.Average(p => p.Quantity), list.Max(p => p.Quantity));
+    }
 
-        return (list.Count,                            // кількість
-                list.Sum(p => p.Quantity),             // сума
-                list.Average(p => p.Quantity),         // середнє (double)
-                list.Max(p => p.Quantity));            // максимум
-    }                                                  // кінець Totals
+    // ДОДАТКОВЕ 1: Join
+    public static IReadOnlyList<string> ProductsWithMovements(IEnumerable<Product> products, IEnumerable<MovementDto> movements)
+    {
+        return products.Join(movements, p => p.Id, m => m.ProductId,
+            (p, m) => $"{p.Sku} {p.Name} → зміна: {m.Delta:+0;-0}").ToList();
+    }
 
-    // ДОДАТКОВЕ 1: Join двох колекцій
-    public static IReadOnlyList<string> ProductsWithMovements(
-        IEnumerable<Product> products, IEnumerable<MovementDto> movements)
-    {                                                  // початок Join-методу
-        // Метод синтаксису Join: з'єднуємо товари та переміщення за ID
-        var query = products.Join(
-            movements,                                 // внутрішня послідовність
-            p => p.Id,                                 // ключ зовнішньої (Product)
-            m => m.ProductId,                          // ключ внутрішньої (Movement)
-            (p, m) => $"{p.Sku} {p.Name} → зміна: {m.Delta:+0;-0}"); // результат
-
-        return query.ToList();                         // матеріалізація
-    }                                                  // кінець Join-методу
-
-    // ДОДАТКОВЕ 2: Власний метод-розширення TopBy
-    public static IEnumerable<T> TopBy<T>(
-        this IEnumerable<T> source, Func<T, int> selector, int n)
-    {                                                  // початок TopBy
-        return source.OrderByDescending(selector).Take(n); // сортуємо і беремо N
-    }                                                  // кінець TopBy
-
-    // ДОДАТКОВЕ 3: Синтаксис запитів (Query Syntax)
+    // ДОДАТКОВЕ 3: Query Syntax
     public static IReadOnlyList<GroupSummary> ByUnitQuerySyntax(IEnumerable<Product> source)
-    {                                                  // початок Query Syntax
-        // Це той самий GroupBy, але записаний як SQL-подібний запит
-        var query = from product in source             // беремо джерело
-                    group product by product.Unit into g // групуємо за Unit
-                    orderby g.Sum(p => p.Quantity) descending // сортуємо групи за сумою
-                    select new GroupSummary(g.Key, g.Count(), g.Sum(p => p.Quantity)); // проєкція
-
-        return query.ToList();                         // матеріалізація
-    }                                                  // кінець Query Syntax
-}                                                      // кінець класу
+    {
+        var query = from product in source
+                    group product by product.Unit into g
+                    orderby g.Sum(p => p.Quantity) descending
+                    select new GroupSummary(g.Key, g.Count(), g.Sum(p => p.Quantity));
+        return query.ToList();
+    }
+}
