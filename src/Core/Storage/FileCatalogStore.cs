@@ -1,89 +1,76 @@
-using System.Text.Json;                                // серіалізація JSON
-using Core.Abstractions;                               // ICatalogStore
-using Core.Domain;                                     // Product
-using Core.Dto;                                        // ProductDto
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using Core.Abstractions;
+using Core.Domain;
+using Core.Dto;
 
-namespace Core.Storage;                                // простір імен сховищ
+namespace Core.Storage;
 
 public sealed class FileCatalogStore(string path) : ICatalogStore
-{                                                      // клас реалізує контракт
-    private static readonly JsonSerializerOptions Options = new()  // налаштування JSON
-    {                                                  // початок ініціалізатора
-        WriteIndented = true                           // з переносами рядків (читабельний файл)
-    };                                                 // кінець ініціалізатора
+{
+    private static readonly JsonSerializerOptions Options = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping // Для кирилиці без \uXXXX
+    };
 
-    private readonly Dictionary<string, Product> _cache = new(StringComparer.OrdinalIgnoreCase);  // кеш
-    private readonly string _path = Path.GetFullPath(path);  // абсолютний шлях до файлу
-    private bool _loaded;                              // чи вже завантажили файл
+    private readonly Dictionary<string, Product> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly string _path = Path.GetFullPath(path);
+    private bool _loaded;
 
-    private void EnsureLoaded()                        // ліниве завантаження
-    {                                                  // початок EnsureLoaded
-        if (_loaded) return;                           // вже завантажено — вихід
+    private void EnsureLoaded()
+    {
+        if (_loaded) return;
+        if (!File.Exists(_path)) { _loaded = true; return; }
+        
+        var dtos = JsonSerializer.Deserialize<List<ProductDto>>(File.ReadAllText(_path), Options) ?? [];
+        _cache.Clear();
+        foreach (var dto in dtos)
+        {
+            var product = Product.FromDto(dto);
+            _cache[product.Id] = product;
+        }
+        _loaded = true;
+    }
 
-        if (File.Exists(_path))                        // файл існує?
-        {                                              // початок if
-            string json = File.ReadAllText(_path);     // читаємо вміст
-            var dtos = JsonSerializer.Deserialize<List<ProductDto>>(json) ?? [];  // JSON → DTO
+    private void Flush()
+    {
+        var dtos = _cache.Values.Select(p => p.ToDto()).ToList();
+        var tmp = _path + ".tmp";
+        
+        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+        File.WriteAllText(tmp, JsonSerializer.Serialize(dtos, Options));
+        
+        // Атомарний запис: спочатку в .tmp, потім переміщення
+        File.Move(tmp, _path, overwrite: true);
+    }
 
-            foreach (var dto in dtos)                  // проходимо по DTO
-            {
-                var p = Product.FromDto(dto);          // DTO → сутність (з перевірками)
-                _cache[p.Id] = p;                      // кладемо в кеш
-            }
-        }                                              // кінець if
+    public IReadOnlyList<Product> List() { EnsureLoaded(); return _cache.Values.ToList(); }
+    public Product? GetById(string id) { EnsureLoaded(); return _cache.GetValueOrDefault(id); }
 
-        _loaded = true;                                // запам'ятовуємо, що завантажили
-    }                                                  // кінець EnsureLoaded
+    public void Add(Product item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        EnsureLoaded();
+        if (_cache.ContainsKey(item.Id)) throw new InvalidOperationException($"Запис з id={item.Id} уже існує.");
+        _cache.Add(item.Id, item);
+        Flush();
+    }
 
-    private void Flush()                               // збереження на диск
-    {                                                  // початок Flush
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);  // створити каталог якщо немає
-        var dtos = _cache.Values.Select(p => p.ToDto()).ToList();   // сутності → DTO
-        File.WriteAllText(_path, JsonSerializer.Serialize(dtos, Options));  // записати
-    }                                                  // кінець Flush
+    public void Update(Product item) { EnsureLoaded(); _cache[item.Id] = item; Flush(); }
 
-    public IReadOnlyList<Product> List()               // отримати список
-    {                                                  // початок List
-        EnsureLoaded();                                // завантажити якщо треба
-        return _cache.Values.ToList();                 // повернути копію
-    }                                                  // кінець List
+    public bool Remove(string id)
+    {
+        EnsureLoaded();
+        if (!_cache.Remove(id)) return false;
+        Flush();
+        return true;
+    }
 
-    public Product? GetById(string id)                 // пошук за id
-    {                                                  // початок GetById
-        EnsureLoaded();                                // завантажити
-        return _cache.GetValueOrDefault(id);           // повернути або null
-    }                                                  // кінець GetById
-
-    public void Add(Product item)                      // додати
-    {                                                  // початок Add
-        ArgumentNullException.ThrowIfNull(item);       // перевірка null
-        EnsureLoaded();                                // завантажити
-        if (_cache.ContainsKey(item.Id))               // перевірка дублікату
-            throw new InvalidOperationException($"Запис з id={item.Id} уже існує.");  // виняток
-
-        _cache.Add(item.Id, item);                     // додати в кеш
-        Flush();                                       // записати на диск
-    }                                                  // кінець Add
-
-    public void Update(Product item)                   // оновити
-    {                                                  // початок Update
-        EnsureLoaded();                                // завантажити
-        _cache[item.Id] = item;                        // оновити в кеші
-        Flush();                                       // записати на диск
-    }                                                  // кінець Update
-
-    public bool Remove(string id)                      // видалити
-    {                                                  // початок Remove
-        EnsureLoaded();                                // завантажити
-        if (!_cache.Remove(id)) return false;          // якщо не було — false
-        Flush();                                       // записати на диск
-        return true;                                   // успіх
-    }                                                  // кінець Remove
-
-    // ДОДАТКОВЕ 2: пошук через LINQ
-    public IReadOnlyList<Product> Search(Func<Product, bool> predicate)  // пошук за умовою
-    {                                                  // початок Search
-        EnsureLoaded();                                // завантажити
-        return _cache.Values.Where(predicate).ToList();  // фільтруємо кеш
-    }                                                  // кінець Search
+    public IReadOnlyList<Product> Search(Func<Product, bool> predicate)
+    {
+        EnsureLoaded();
+        return _cache.Values.Where(predicate).ToList();
+    }
 }

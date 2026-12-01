@@ -1,139 +1,90 @@
-using System;                                          // Console, Stopwatch
-using System.Collections.Generic;                      // List
-using System.Diagnostics;                              // Stopwatch
-using System.IO;                                       // Path
-using System.Linq;                                     // LINQ
-using System.Text;                                     // Encoding
-using System.Threading;                                // CancellationToken
-using Core;                                           
-using Core.Abstractions;                               // ICatalogStore
-using Core.Domain;                                     // Product
-using Core.Events;                                     // Події
-using Core.Reports;                                    // ReportService
-using Cli.Notifications;                               // Sinks
-using Core.Services;                                   // CatalogService
-using Core.Storage;                                    // StoreFactory, JsonCatalogImporter
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using Core;
+using Core.Abstractions;
+using Core.Configuration;
+using Core.Domain;
+using Core.Reports;
+using Cli.Notifications;
+using Core.Services;
+using Core.Storage;
+using Microsoft.Extensions.Configuration;
+using System.Text.Json;
+using System.Text.Encodings.Web;
 
-Console.OutputEncoding = Encoding.UTF8;                
+Console.OutputEncoding = Encoding.UTF8;
 
-// 1. Ініціалізація
-ICatalogStore store = StoreFactory.Create(args);       
-var fileSink = new FileSink(Path.Combine(Directory.GetCurrentDirectory(), "logs", "sink.log")); 
-bool useSink = args.Contains("--sink");
-var service = new CatalogService(store, useSink ? fileSink : null);
+// 1. Збираємо конфігурацію
+var envName = Environment.GetEnvironmentVariable("CROSSAPP_ENVIRONMENT") ?? "Development";
+var config = new ConfigurationBuilder()
+    .SetBasePath(AppContext.BaseDirectory)
+    .AddJsonFile("appsettings.json", optional: false, reloadOnChange: false)
+    .AddJsonFile($"appsettings.{envName}.json", optional: true)
+    .AddUserSecrets(Assembly.GetExecutingAssembly(), optional: true)
+    .AddEnvironmentVariables(prefix: "CROSSAPP_")
+    .AddCommandLine(args)
+    .Build();
 
-// 2. Визначаємо підкоманду
-var command = args.FirstOrDefault(a => !a.StartsWith("--")) ?? "report-top";
-var items = service.All();
+var options = config.Get<AppOptions>() ?? new AppOptions();
 
-// 3. --- БЛОК АСИНХРОННОГО ІМПОРТУ (Крок 5) ---
-if (command == "import")
+// 2. Перевірка змінної CROSSAPP_DATA_PATH
+var legacyPath = Environment.GetEnvironmentVariable("CROSSAPP_DATA_PATH");
+var storage = new StorageOptions
 {
-    using var cts = new CancellationTokenSource();
+    DataPath = string.IsNullOrWhiteSpace(legacyPath) ? options.Storage.DataPath : legacyPath,
+    FileName = options.Storage.FileName
+};
+
+// 3. Ініціалізація сховища
+string dataPath = storage.ResolveFullPath(AppContext.BaseDirectory);
+ICatalogStore store = new FileCatalogStore(dataPath); // Для лаби 9 завжди використовуємо файл
+var service = new CatalogService(store);
+
+// 4. Читання Secret
+var apiKey = config["Integration:ApiKey"];
+string apiKeyStatus = apiKey is null ? "не заданий" : $"присутній, довжина {apiKey.Length}";
+
+Console.WriteLine($"Файл даних : {dataPath}");
+Console.WriteLine($"ApiKey     : {apiKeyStatus}");
+
+// 5. Якщо база порожня, додамо тестових даних для демонстрації (ПЕРЕМІЩЕНО ВИЩЕ)
+if (store.List().Count == 0)
+{
+    service.Add("SKU-901", "Цемент М400", "мішок", 40);
+    service.Add("SKU-902", "Пісок", "т", 10);
+    service.Add("SKU-903", "Цегла", "шт", 500);
+}
+
+// 6. Команди
+var command = args.FirstOrDefault(a => !a.StartsWith("--")) ?? "report-top";
+
+if (command == "export")
+{
+    var items = store.List();
+    var exportOptions = new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    var dtos = items.Select(p => p.ToDto()).ToList();
+    var json = JsonSerializer.Serialize(dtos, exportOptions);
     
-    // Обробка Ctrl+C
-    Console.CancelKeyPress += (_, e) => 
-    { 
-        e.Cancel = true; // не вбивати програму відразу
-        cts.Cancel();    // подати сигнал скасування
-        Console.WriteLine("Скасування...");
-    };
-
-    // ДОДАТКОВЕ 2: Зв'язані токени (для таймауту)
-    using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(2)); // таймаут 2 секунди
-    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, timeoutCts.Token);
+    File.WriteAllText(dataPath, json); 
     
-    // ДОДАТКОВЕ 3: Прогрес
-    var progress = new Progress<int>(percent => Console.Write($"\rІмпорт: {percent}%"));
-
-    var importer = new JsonCatalogImporter();
-    string jsonPath = Path.Combine("data", "catalog.json");
-
-    try
-    {
-        // Передаємо зв'язаний токен!
-        int added = await service.ImportAsync(importer, jsonPath, progress, linkedCts.Token);
-        Console.WriteLine($"\nІмпортовано записів: {added}");
-    }
-    catch (OperationCanceledException) // обробляємо скасування/таймаут
-    {
-        Console.WriteLine($"\nІмпорт скасовано. Причина: {(timeoutCts.IsCancellationRequested ? "Таймаут" : "Ctrl+C")}");
-    }
-    catch (DomainException ex) // обробляємо доменні помилки (погані дані)
-    {
-        Console.WriteLine($"\nДані відхилено: {ex.Message}");
-    }
-    catch (FileNotFoundException)
-    {
-        Console.WriteLine($"\nФайл не знайдено: {jsonPath}");
-    }
+    Console.WriteLine($"Експортовано {items.Count} записів у {Path.GetFileName(dataPath)}");
     return 0;
 }
 
-// 4. --- БЛОК ЗВІТІВ (з 7-ї лаби) ---
 switch (command)
 {
     case "report-top":
-        Print(ReportService.TopByQuantity(items, 5));
-        break;
-    case "report-top-name":
-        Print(ReportService.TopByNameLength(items, 5));
-        break;
-    case "report-low":
-        Print(ReportService.LowStock(items, 10));
-        break;
-    case "report-groups":
-        foreach (var g in ReportService.ByUnit(items))
-            Console.WriteLine($"  {g.Key,-6} позицій: {g.Count,3} сумарно: {g.TotalQuantity,6}");
-        break;
-    case "report-sum":
-        var t = ReportService.Totals(items);
-        Console.WriteLine($" позицій {t.Items}, всього {t.Total}, середнє {t.Average:F2}, макс {t.Max}");
-        break;
-    case "report-join":
-        var movements = new List<MovementDto> { new("P-001", 50), new("P-004", -10), new("P-011", 8) };
-        foreach (var line in ReportService.ProductsWithMovements(items, movements))
-            Console.WriteLine($"  {line}");
-        break;
-    case "report-query-syntax":
-        foreach (var g in ReportService.ByUnitQuerySyntax(items))
-            Console.WriteLine($"  {g.Key,-6} позицій: {g.Count,3} сумарно: {g.TotalQuantity,6}");
-        break;
-    case "demo-deferred":
-        Console.WriteLine("=== Демо відкладеного виконання ===");
-        var source = items.ToList(); 
-        var query = source.Where(p => p.Quantity < 10); 
-        Console.WriteLine($"Дефіцитних до змін: {query.Count()}"); 
-        source.Add(Product.Create("tmp00001", "SKU-999", "Скоба", "шт", 3)); 
-        Console.WriteLine($"Дефіцитних після змін: {query.Count()}"); 
-        var snapshot = query.ToList(); 
-        source.Clear(); 
-        Console.WriteLine($"У знімку лишилось: {snapshot.Count}"); 
-        break;
-    case "demo-stopwatch":
-        Console.WriteLine("=== Додаткове 4: Порівняння швидкості ===");
-        var largeData = Enumerable.Range(1, 100_000).Select(i => Product.Create($"ID{i}", $"SKU-{i}", $"Товар {i}", "шт", i % 100)).ToList();
-        var sw = Stopwatch.StartNew();
-        var result1 = largeData.Where(p => p.Quantity < 100).ToList(); 
-        sw.Stop();
-        Console.WriteLine($"З ToList: {sw.ElapsedMilliseconds} мс, знайдено {result1.Count}");
-        sw.Restart();
-        var query2 = largeData.Where(p => p.Quantity < 100); 
-        int count = 0; foreach (var p in query2) count++; 
-        sw.Stop();
-        Console.WriteLine($"Без ToList: {sw.ElapsedMilliseconds} мс, знайдено {count}");
+        foreach (var l in ReportService.TopByQuantity(store.List(), 5))
+            Console.WriteLine($" {l.Sku,-10} {l.Name,-22} {l.Quantity,6} {l.Unit}");
         break;
     default:
-        Console.WriteLine("Доступні команди:");
-        Console.WriteLine("  report-top | report-top-name | report-low | report-groups | report-sum");
-        Console.WriteLine("  report-join | report-query-syntax | demo-deferred | demo-stopwatch | import");
+        Console.WriteLine("Доступні команди: export, report-top");
         break;
 }
 
 return 0;
-
-static void Print(IReadOnlyList<StockLine> lines)
-{                                                      
-    foreach (var l in lines)
-        Console.WriteLine($" {l.Sku,-10} {l.Name,-30} {l.Quantity,6} {l.Unit}");
-}
