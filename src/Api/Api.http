@@ -1,0 +1,35 @@
+@baseUrl = http://localhost:5080
+
+### Health check
+GET {{baseUrl}}/health
+
+### Отримати список (з пагінацією та пошуком) - Додаткове 1
+GET {{baseUrl}}/api/products?page=1&pageSize=5&search=Цемент
+
+### Створити новий товар
+POST {{baseUrl}}/api/products
+Content-Type: application/json
+
+{
+  "sku": "A-200",
+  "name": "Новий товар",
+  "unit": "кг",
+  "quantity": 15
+}
+
+### Отримати за ID (заміни ID на реальний)
+GET {{baseUrl}}/api/products/{{id}}
+
+### Оновити (PUT)
+PUT {{baseUrl}}/api/products/{{id}}
+Content-Type: application/json
+
+{
+  "sku": "A-200",
+  "name": "Оновлений товар",
+  "unit": "кг",
+  "quantity": 20
+}
+
+### Видалити (DELETE)
+DELETE {{baseUrl}}/api/products/{{id}}

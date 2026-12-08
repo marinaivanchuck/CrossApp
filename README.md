@@ -84,3 +84,33 @@ dotnet run --project src/Cli -- --file
 
 Публікація виконана командою:
 dotnet publish src/Cli -c Release -r RID --self-contained true
+
+## Конфігурація (лаб 9)
+
+Проєкт використовує `appsettings.json` та `appsettings.Development.json`. 
+Конфіденційні дані (секрети) зберігаються лише в `user-secrets` і не комітяться в Git.
+
+### Таблиця ключів конфігурації
+
+| Ключ у JSON | Опис | Значення за замовчуванням | Змінна середовища (префікс CROSSAPP_) |
+|---|---|---|---|
+| `Storage:DataPath` | Папка для збереження даних | `data` | `CROSSAPP_Storage__DataPath` |
+| `Storage:FileName` | Ім'я файлу з даними | `items.json` | `CROSSAPP_Storage__FileName` |
+| `EnvironmentName` | Назва середовища | `Development` | `CROSSAPP_EnvironmentName` |
+| `Integration:ApiKey` | Секретний ключ (тільки в user-secrets) | (відсутній) | `CROSSAPP_Integration__ApiKey` |
+
+*(Примітка: подвійне підкреслення `__` у змінних середовища замінює двокрапку `:` у вкладених ключах).*
+
+### Перевизначення шляху через змінні середовища
+
+Для швидкої зміни шляху передбачена спеціальна змінна `CROSSAPP_DATA_PATH` (без префікса `Storage`).
+
+**Bash (macOS / Linux):**
+```bash
+export CROSSAPP_DATA_PATH="/tmp/my_custom_data"
+dotnet run --project src/Cli -- export
+
+PowerShell (Windows):
+
+$env:CROSSAPP_DATA_PATH="C:\temp\my_custom_data"
+dotnet run --project src/Cli -- export
